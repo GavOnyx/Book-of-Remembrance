@@ -18,6 +18,9 @@ Download the APK from the [Releases](https://github.com/GavOnyx/Book-of-Remembra
 
 Welcome to the Book of Remembrance app (aka Remembrance). This was designed with the Area Book / Preach My Gospel app in mind as developed by the LDS church (contacts are integrated with events, and events can be marked as 'happened', etc). But this is not just a calendar app — it is a way to record and plan your life.
 
+<img width="591" height="1280" alt="1000009961" src="https://github.com/user-attachments/assets/50087940-d206-4320-ad98-973070c20e2a" /> <img width="591" height="1280" alt="1000009962" src="https://github.com/user-attachments/assets/d359ca05-0169-4dbf-88d3-6d867463f2af" /> <img width="591" height="1280" alt="1000009963" src="https://github.com/user-attachments/assets/c0f61aea-aa0c-4970-b721-8eed496bfc27" /> <img width="591" height="1280" alt="1000009959" src="https://github.com/user-attachments/assets/6b61ac0e-986b-45d2-a9bd-aef695609427" /> <img width="591" height="1280" alt="1000009958" src="https://github.com/user-attachments/assets/22b3a63e-8247-466b-bdc0-828e5b990f22" /> <img width="591" height="1280" alt="1000009960" src="https://github.com/user-attachments/assets/c9680e87-554d-4a20-b2e9-2a48f87577d2" />
+
+
 ## The Home View
 
 - A month overview shows how much of your day is scheduled/planned for.
@@ -82,6 +85,10 @@ The APK lands in `app/build/outputs/apk/release/`. The release build is signed w
 ## Full documentation
 
 The complete documentation for the app is in [docs/remembrance-documentation.html](https://github.com/GavOnyx/Book-of-Remembrance/blob/main/app/src/main/assets/remembrance-documentation.html) — open it in any browser. It is also bundled in the app itself: Settings → Download the full documentation.
+
+## Disclaimer
+
+This project is not affiliated with nor representative of the Church of Jesus Christ of Latter Day Saints. Any actions or statements or code is solely attributed to the individual who acted or produced such statements/code
 
 ## License
 
