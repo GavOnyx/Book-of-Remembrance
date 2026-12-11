@@ -31,7 +31,17 @@ data class SyncEvent(
     val seriesId: String?,
     val rrule: String?,
     /** Stable contact UIDs linked to this event. */
-    val contactUids: List<String>
+    val contactUids: List<String>,
+    /**
+     * Per-category modification stamps (v1.1.0 category-level merge).
+     * 0 means "absent" (an older sender): the receiver falls back to
+     * [updatedAt] for that category, i.e. whole-row behavior.
+     */
+    val titleAt: Long = 0,
+    val dateTimeAt: Long = 0,
+    val locationAt: Long = 0,
+    val statusAt: Long = 0,
+    val detailsAt: Long = 0
 )
 
 /**
@@ -102,6 +112,13 @@ object SyncCodec {
             }
             line("X-CALONYX-STATUS:${xStatus(event.status)}")
             line("X-CALONYX-UPDATED-AT:${event.updatedAt}")
+            // v1.1.0: per-category stamps so the receiver can merge per
+            // category instead of whole-row last-writer-wins.
+            line("X-CALONYX-TITLE-AT:${event.titleUpdatedAt}")
+            line("X-CALONYX-DATETIME-AT:${event.dateTimeUpdatedAt}")
+            line("X-CALONYX-LOCATION-AT:${event.locationUpdatedAt}")
+            line("X-CALONYX-STATUS-AT:${event.statusUpdatedAt}")
+            line("X-CALONYX-DETAILS-AT:${event.detailsUpdatedAt}")
             for (c in contacts) {
                 val cuid = c.vcardUid ?: continue
                 val cn = escapeText(c.displayName)
@@ -180,7 +197,17 @@ object SyncCodec {
                 ?.trim()?.takeIf { it.isNotEmpty() },
             rrule = props.firstOrNull { it.name == "RRULE" }?.value
                 ?.trim()?.takeIf { it.isNotEmpty() },
-            contactUids = contactUids
+            contactUids = contactUids,
+            titleAt = props.firstOrNull { it.name == "X-CALONYX-TITLE-AT" }?.value
+                ?.trim()?.toLongOrNull() ?: 0L,
+            dateTimeAt = props.firstOrNull { it.name == "X-CALONYX-DATETIME-AT" }?.value
+                ?.trim()?.toLongOrNull() ?: 0L,
+            locationAt = props.firstOrNull { it.name == "X-CALONYX-LOCATION-AT" }?.value
+                ?.trim()?.toLongOrNull() ?: 0L,
+            statusAt = props.firstOrNull { it.name == "X-CALONYX-STATUS-AT" }?.value
+                ?.trim()?.toLongOrNull() ?: 0L,
+            detailsAt = props.firstOrNull { it.name == "X-CALONYX-DETAILS-AT" }?.value
+                ?.trim()?.toLongOrNull() ?: 0L
         )
     }
 }

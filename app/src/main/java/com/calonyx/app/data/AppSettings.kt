@@ -51,6 +51,23 @@ data class AppSettings(
     val autoCreateContactsOnImport: Boolean = true,
     /** Stats section: how many past days (0–30) to include alongside today. */
     val statsPastDays: Int = 7,
+    /**
+     * Stats scope (v1.1.0): true = the Home stats pull from ALL events,
+     * false = only events overlapping the day fill window. Default true.
+     * Governs both the Types and Contacts stats modes.
+     *
+     * RETIRED in v1.1.2 — replaced by [statsScope]. The column stays in
+     * the table (never read or written) so the upgrade needs no table
+     * rebuild; see MIGRATION_14_15.
+     */
+    val statsAllEvents: Boolean = true,
+    /**
+     * Stats scope (v1.1.2): which events the Home stats pull from, one
+     * of [StatsScope] values. Replaces the retired [statsAllEvents]
+     * toggle. Default "events" — stats compare only recorded events
+     * against each other, with no unused-time slice.
+     */
+    val statsScope: String = StatsScope.EVENTS.value,
     /** Stats section view, one of [StatsMode] names. */
     val statsMode: String = StatsMode.TYPE.name,
     /**
@@ -80,6 +97,7 @@ data class AppSettings(
             contactSortOrder = ContactSort.fromName(contactSortOrder).name,
             textScale = textScale.coerceIn(0.5f, 3f),
             statsPastDays = statsPastDays.coerceIn(0, 30),
+            statsScope = StatsScope.fromValue(statsScope).value,
             statsMode = StatsMode.fromName(statsMode).name
         )
     }
@@ -93,6 +111,36 @@ enum class StatsMode(val label: String) {
     companion object {
         fun fromName(name: String?): StatsMode =
             values().firstOrNull { it.name == name } ?: TYPE
+    }
+}
+
+/**
+ * Which events the Home stats pull from (v1.1.2). Persisted by [value]
+ * in [AppSettings.statsScope]; the label is the exact Settings dropdown
+ * text.
+ *
+ * - EVENTS: only recorded events count. Type stats compare the types
+ *   against each other (denominator = sum of event-type durations) and
+ *   there is no unused-time slice — unused time is simply not tracked.
+ * - FILL_WINDOW: the pre-v1.1.0 behavior — per-type time clipped to each
+ *   day's fill window, denominator = total fill-window time, unused
+ *   time included as a slice.
+ * - ALL_DAY: the v1.1.0 all-events behavior — whole days 00:00–24:00
+ *   (today clipped at now), denominator = total day time, unused time
+ *   included as a slice.
+ *
+ * Contacts stats follow the same event set (no unused concept there):
+ * EVENTS and ALL_DAY count all events; FILL_WINDOW counts only events
+ * overlapping that day's fill window.
+ */
+enum class StatsScope(val value: String, val label: String) {
+    EVENTS("events", "Stats pull from events"),
+    FILL_WINDOW("fillWindow", "Stats pull from day fill window"),
+    ALL_DAY("allDay", "Stats pull from all day");
+
+    companion object {
+        fun fromValue(value: String?): StatsScope =
+            values().firstOrNull { it.value == value } ?: EVENTS
     }
 }
 

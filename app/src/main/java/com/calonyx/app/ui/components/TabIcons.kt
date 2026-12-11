@@ -381,3 +381,44 @@ fun EmailIcon(tint: Color, modifier: Modifier = Modifier) {
         drawPath(flap, color = tint, style = Stroke(width = stroke))
     }
 }
+
+/**
+ * Location pin glyph: circle head with a point below, hand-drawn like
+ * the other icons. Used by the event editor's open-in-maps button.
+ */
+@Composable
+fun LocationPinIcon(tint: Color, modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier.size(24.dp)) {
+        val w = size.width
+        val h = size.height
+        val stroke = w * 0.09f
+        // Pin head: circle.
+        drawCircle(
+            color = tint,
+            radius = w * 0.26f,
+            center = Offset(w * 0.5f, h * 0.36f),
+            style = Stroke(width = stroke)
+        )
+        // Pin point: two lines from the circle's lower edge to the tip.
+        drawLine(
+            color = tint,
+            start = Offset(w * 0.30f, h * 0.52f),
+            end = Offset(w * 0.5f, h * 0.92f),
+            strokeWidth = stroke,
+            cap = StrokeCap.Round
+        )
+        drawLine(
+            color = tint,
+            start = Offset(w * 0.70f, h * 0.52f),
+            end = Offset(w * 0.5f, h * 0.92f),
+            strokeWidth = stroke,
+            cap = StrokeCap.Round
+        )
+        // Center dot.
+        drawCircle(
+            color = tint,
+            radius = w * 0.07f,
+            center = Offset(w * 0.5f, h * 0.36f)
+        )
+    }
+}

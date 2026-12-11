@@ -53,9 +53,58 @@ class CalOnyxRepository(private val db: CalOnyxDatabase) {
         // conflicts work. The sync engine uses the raw DAO directly to
         // preserve incoming timestamps. Writing a live row supersedes any
         // tombstone for its UID (e.g. undo after delete).
-        val stamped = event.copy(updatedAt = nowMillis())
+        // v1.1.0: the per-category stamps are diffed against the stored
+        // row (see stampCategories), so this save stamps exactly the
+        // categories it changed — the editor, journal, import, and
+        // recurring-instance paths all funnel through here.
+        val stamped = stampCategories(event, nowMillis())
         stamped.icalUid?.let { db.tombstoneDao().delete(Tombstone.EVENT, it) }
         return db.eventDao().upsert(stamped)
+    }
+
+    /**
+     * Per-category sync stamps (v1.1.0): returns [event] with each of
+     * the five category stamps set to [now] for the categories whose
+     * values differ from the stored row, and the stored stamp kept for
+     * the categories that didn't change. A new row (no stored row) stamps
+     * every category with [now]. The caller always sets updatedAt itself
+     * (this helper never touches it). Callers that write an event without
+     * going through [saveEvent]/[updateEvent] must stamp explicitly —
+     * see [duplicateEvents] and [restoreDeletedEvents].
+     *
+     * The category value sets: Title = title; DateTime = startTime,
+     * endTime, eventTypeId, seriesId, recurrenceRule (times, type, and
+     * series travel together — picking a type can move the end time via
+     * its default duration, and detaching an instance clears the series
+     * link); Location = location; Status = status; Details = description.
+     * Contact links are NOT a category (they sync as link membership).
+     */
+    private suspend fun stampCategories(event: Event, now: Long): Event {
+        // The ?: must apply to the whole if-expression (parenthesized):
+        // without the parens it binds to the else branch only and the
+        // stored row stays nullable.
+        val stored = (if (event.id != 0L) db.eventDao().getById(event.id) else null)
+            ?: return event.copy(
+                updatedAt = now,
+                titleUpdatedAt = now,
+                dateTimeUpdatedAt = now,
+                locationUpdatedAt = now,
+                statusUpdatedAt = now,
+                detailsUpdatedAt = now
+            )
+        return event.copy(
+            updatedAt = now,
+            titleUpdatedAt = if (event.title != stored.title) now else stored.titleUpdatedAt,
+            dateTimeUpdatedAt = if (event.startTime != stored.startTime ||
+                event.endTime != stored.endTime ||
+                event.eventTypeId != stored.eventTypeId ||
+                event.seriesId != stored.seriesId ||
+                event.recurrenceRule != stored.recurrenceRule
+            ) now else stored.dateTimeUpdatedAt,
+            locationUpdatedAt = if (event.location != stored.location) now else stored.locationUpdatedAt,
+            statusUpdatedAt = if (event.status != stored.status) now else stored.statusUpdatedAt,
+            detailsUpdatedAt = if (event.description != stored.description) now else stored.detailsUpdatedAt
+        )
     }
 
     /**
@@ -84,10 +133,14 @@ class CalOnyxRepository(private val db: CalOnyxDatabase) {
 
     /**
      * Non-destructive in-place update (same rationale as [updateContact]).
-     * Used when stamping stable export UIDs onto existing events.
+     * Used when stamping stable export UIDs onto existing events — and by
+     * the journal save, bulk status/type edits, and drag-move commit, all
+     * of which change real fields. Per-category stamps are diffed like
+     * [saveEvent] (see [stampCategories]); a UID-only write stamps no
+     * category, so the row's merge state is untouched.
      */
     suspend fun updateEvent(event: Event) {
-        val stamped = event.copy(updatedAt = nowMillis())
+        val stamped = stampCategories(event, nowMillis())
         stamped.icalUid?.let { db.tombstoneDao().delete(Tombstone.EVENT, it) }
         db.eventDao().update(stamped)
     }
@@ -147,7 +200,20 @@ class CalOnyxRepository(private val db: CalOnyxDatabase) {
             val liveContactIds = db.contactDao().getAll().map { it.id }.toSet()
             deleted.events.forEach { e ->
                 e.icalUid?.let { db.tombstoneDao().delete(Tombstone.EVENT, it) }
-                db.eventDao().upsert(e.copy(updatedAt = now))
+                // v1.1.0: the restore is a modification that resurrects
+                // the row, so every category re-stamps with now — the
+                // same whole-row semantics as before (a restore wins
+                // the next sync the way a fresh updatedAt used to).
+                db.eventDao().upsert(
+                    e.copy(
+                        updatedAt = now,
+                        titleUpdatedAt = now,
+                        dateTimeUpdatedAt = now,
+                        locationUpdatedAt = now,
+                        statusUpdatedAt = now,
+                        detailsUpdatedAt = now
+                    )
+                )
             }
             db.eventDao().insertRefs(deleted.refs.filter { it.contactId in liveContactIds })
         }
@@ -396,12 +462,21 @@ class CalOnyxRepository(private val db: CalOnyxDatabase) {
         if (events.isEmpty()) return
         db.withTransaction {
             events.forEach { event ->
+                // v1.1.0: a duplicate is a brand-new row, so every
+                // category stamps with now (this path bypasses
+                // saveEvent, so the stamps are set explicitly).
+                val now = nowMillis()
                 val copy = event.copy(
                     id = 0,
                     icalUid = UUID.randomUUID().toString(),
                     seriesId = null,
                     recurrenceRule = null,
-                    updatedAt = nowMillis()
+                    updatedAt = now,
+                    titleUpdatedAt = now,
+                    dateTimeUpdatedAt = now,
+                    locationUpdatedAt = now,
+                    statusUpdatedAt = now,
+                    detailsUpdatedAt = now
                 )
                 val newId = db.eventDao().upsert(copy)
                 val contactIds = db.eventDao()

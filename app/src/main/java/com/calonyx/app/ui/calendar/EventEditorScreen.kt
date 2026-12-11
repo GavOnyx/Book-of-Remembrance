@@ -1,6 +1,9 @@
 // The event editor: title, type, times, repeat, status, location, details, and people.
 
 package com.calonyx.app.ui.calendar
+import android.content.Intent
+import android.net.Uri
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 
 import androidx.compose.foundation.BorderStroke
@@ -10,6 +13,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -25,6 +29,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeContent
@@ -48,10 +53,14 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExposedDropdownMenuBox
 import androidx.compose.material3.ExposedDropdownMenuDefaults
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -74,10 +83,18 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInWindow
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.input.VisualTransformation
 import com.calonyx.app.data.AppSettings
 import com.calonyx.app.data.CalOnyxRepository
 import com.calonyx.app.data.Contact
@@ -89,6 +106,7 @@ import com.calonyx.app.data.importexport.Recurrence
 import com.calonyx.app.data.importexport.RecurrenceChoice
 import com.calonyx.app.data.importexport.summary
 import com.calonyx.app.data.importexport.toRRule
+import com.calonyx.app.ui.components.LocationPinIcon
 import com.calonyx.app.ui.displayColor
 import com.calonyx.app.ui.displayLabel
 import com.calonyx.app.ui.formatDate
@@ -99,11 +117,13 @@ import com.calonyx.app.ui.toLocalDateTime
 import com.calonyx.app.ui.toMillisAt
 import com.calonyx.app.ui.toUtcPickerMillis
 import com.calonyx.app.ui.utcPickerMillisToLocalDate
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.time.Instant
 import java.time.LocalTime
 import java.time.ZoneId
 import java.util.UUID
+import kotlin.math.roundToInt
 
 /**
  * Full-screen event editor: title, start/end date+time, type, status,
@@ -132,6 +152,10 @@ fun EventEditorScreen(
     modifier: Modifier = Modifier
 ) {
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+    // v1.1.0: snackbar host for the open-in-maps button's "no maps app"
+    // message (the editor had no host before — its errors are inline).
+    val snackbarHostState = remember { SnackbarHostState() }
     val existing: EventWithContacts? by
         (if (eventId != null) repository.observeEventWithContacts(eventId)
          else kotlinx.coroutines.flow.flowOf(null))
@@ -191,8 +215,122 @@ fun EventEditorScreen(
     val editorScroll = rememberScrollState()
     val titleBiv = remember { BringIntoViewRequester() }
     val locationBiv = remember { BringIntoViewRequester() }
-    val descriptionBiv = remember { BringIntoViewRequester() }
     var typeMenuExpanded by remember { mutableStateOf(false) }
+
+    // v1.1.0: cursor-based auto-scroll for the Details field. The
+    // editor had no auto-scroll while typing; this is the same fixed
+    // cursor logic as the journal (item 7) — NOT the old bottom-clamp:
+    // keep the cursor's line fully visible plus half a line of padding,
+    // cursor-above → near the top, cursor-below → near the bottom of
+    // the keyboard-shortened visible area. The title/location fields
+    // keep their bring-into-view (they are one line tall).
+    val density = LocalDensity.current
+    // v1.1.1: the IME bottom, mirroring the journal — drives the
+    // keyboard-open re-scroll below.
+    val imeBottomPx = WindowInsets.ime.getBottom(density)
+    // v1.1.2: coordinates of the scroll VIEWPORT — captured on the
+    // node between the inset paddings and verticalScroll, so its
+    // size is exactly the visible height (outer height minus the
+    // top padding and the safeContent bottom inset) and its
+    // position is the viewport's top edge on screen. The old
+    // measurement used the outer Column's size minus only the
+    // bottom inset, which overstated the visible height by the top
+    // padding (top bar + status bar, ~100dp): the scroll then
+    // believed the cursor was visible while it was still under the
+    // keyboard, and every correction overshot downward by the same
+    // amount.
+    var editorViewportCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    var descriptionFieldCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    var descriptionLayout by remember { mutableStateOf<TextLayoutResult?>(null) }
+    var descriptionFocused by remember { mutableStateOf(false) }
+    fun scrollDescriptionCursorIntoView() {
+        val viewport = editorViewportCoords ?: return
+        val field = descriptionFieldCoords ?: return
+        val layout = descriptionLayout ?: return
+        val cursor = layout.getCursorRect(
+            // Clamp against the LAYOUT's text length, not the state's:
+            // descriptionLayout lags one edit behind description (it
+            // updates on the next composition), so typing at the very
+            // end would otherwise pass an offset one past what this
+            // layout contains and getCursorRect would throw (v1.1.2
+            // crash: offset(184) out of bounds [0, 183]). The journal
+            // clamps this way and has never crashed.
+            description.selection.start.coerceIn(0, layout.layoutInput.text.length)
+        )
+        // Cursor position in the scroll content's coordinates: the
+        // field's offset below the viewport's top edge (which moves
+        // with scrolling) plus the current scroll offset. (The rect
+        // is in text-layout coordinates; the few dp of decoration
+        // padding above it are absorbed by the half-line padding
+        // below.)
+        val fieldTopInViewport = field.positionInWindow().y - viewport.positionInWindow().y
+        val cursorTop = fieldTopInViewport + editorScroll.value + cursor.top
+        val cursorBottom = fieldTopInViewport + editorScroll.value + cursor.bottom
+        val halfLine = (cursor.bottom - cursor.top) / 2
+        val viewportHeight = viewport.size.height.toFloat()
+        val visibleTop = editorScroll.value.toFloat()
+        val visibleBottom = visibleTop + viewportHeight
+        val delta = when {
+            cursorBottom + halfLine > visibleBottom ->
+                (cursorBottom + halfLine - visibleBottom).roundToInt()
+            cursorTop - halfLine < visibleTop ->
+                (cursorTop - halfLine - visibleTop).roundToInt()
+            else -> return
+        }
+        val newValue = (editorScroll.value + delta).coerceIn(0, editorScroll.maxValue)
+        if (newValue == editorScroll.value) return
+        scope.launch { editorScroll.scrollTo(newValue) }
+    }
+    // v1.1.2: delayed re-assert of the cursor scroll. The immediate
+    // scrolls above run first, but BasicTextField carries its own
+    // internal bring-into-view (foundation 1.6.8, CoreTextField:
+    // on focus it requests the WHOLE field be brought into view,
+    // and there is no public switch to turn it off), dispatched
+    // post-composition from inside the field — i.e. AFTER the
+    // immediate scroll. A field taller than the viewport cannot
+    // fit, so the scrollable parent's responder aligns its bottom
+    // edge: scroll to max. That is the bottom-pull that beat
+    // v1.1.1 (its IME trigger re-asserted at the same time, not
+    // after it). The re-assert below runs AFTER the foundation
+    // request has been dispatched, and ScrollState.scrollTo
+    // cancels the foundation's in-flight animated scroll through
+    // the shared scroll mutex, so the cursor position lands last.
+    // Two passes (~100ms and ~350ms) cover an early dispatch and
+    // a late one (e.g. IME-open relayout); both are no-ops while
+    // the cursor is already visible, so they never fight manual
+    // scrolling. Bumping the tick restarts the effect, so while
+    // typing fast the passes fire in the gaps between keystrokes
+    // and once typing pauses.
+    var descriptionScrollTick by remember { mutableStateOf(0) }
+    fun requestDescriptionScrollReassert() { descriptionScrollTick++ }
+    LaunchedEffect(descriptionScrollTick) {
+        if (descriptionScrollTick == 0) return@LaunchedEffect
+        delay(100)
+        if (descriptionFocused) scrollDescriptionCursorIntoView()
+        delay(250)
+        if (descriptionFocused) scrollDescriptionCursorIntoView()
+    }
+    // A tap that only moves the cursor (no typing) still brings it
+    // into view.
+    LaunchedEffect(description.selection) {
+        if (descriptionFocused) {
+            scrollDescriptionCursorIntoView()
+            requestDescriptionScrollReassert()
+        }
+    }
+    // v1.1.1: re-scroll when the keyboard opens — the journal has
+    // this trigger (LaunchedEffect(imeBottom)) and the editor did
+    // not, so opening the keyboard could shrink the visible area
+    // and leave the cursor outside it with nothing to recover it.
+    // v1.1.2: the immediate re-scroll alone did NOT fix it (the
+    // foundation's bring-into-view still won afterwards), so this
+    // trigger now also requests the delayed re-assert above.
+    LaunchedEffect(imeBottomPx) {
+        if (imeBottomPx > 0 && descriptionFocused) {
+            scrollDescriptionCursorIntoView()
+            requestDescriptionScrollReassert()
+        }
+    }
 
     // Populate fields once the existing event loads.
     LaunchedEffect(existing, eventId) {
@@ -332,6 +470,7 @@ fun EventEditorScreen(
 
     Scaffold(
         modifier = modifier,
+        snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
             TopAppBar(
                 title = { Text(if (eventId == null) "New Event" else "Edit Event") },
@@ -369,6 +508,10 @@ fun EventEditorScreen(
                 // keyboard twice — the same double-count dead band
                 // as the journal list, masked here only because the
                 // fields' bring-into-view still revealed them.
+                // v1.1.2: viewport coordinates for the cursor scroll —
+                // this node sits between the inset paddings and the
+                // scroll, so its size/position are the viewport's.
+                .onGloballyPositioned { editorViewportCoords = it }
                 .verticalScroll(editorScroll)
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -467,11 +610,14 @@ fun EventEditorScreen(
                 label = "Starts",
                 millis = startMillis,
                 onChanged = {
+                    // v1.1.1: moving the start past the end shifts the
+                    // end by the same amount (duration preserved)
+                    // instead of clamping it to the start — clamping
+                    // zeroed the duration on date changes, which then
+                    // broke the timeline overlap test.
+                    if (endMillis < it) endMillis += (it - startMillis)
                     startMillis = it
                     timesDirty = true
-                    // Moving the start past the end pushes the end forward to
-                    // match; end must never precede start.
-                    if (endMillis < it) endMillis = it
                 }
             )
             DateTimeRow(
@@ -519,33 +665,109 @@ fun EventEditorScreen(
                 }
             }
 
-            OutlinedTextField(
+            // v1.1.0: open-in-maps button on the location row — the
+            // location field narrows and the pin sits immediately to
+            // its right, shown only when a location is entered. The
+            // geo: intent opens whichever maps app is installed
+            // (Google Maps, Waze, an OSM app — Apple Maps doesn't
+            // exist on Android). No handler → snackbar, never a crash.
+            // The details/editor views are one screen when reached
+            // from the timeline, so this covers both; the journal
+            // view has no location row and gets no button.
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                OutlinedTextField(
                     keyboardOptions = KeyboardOptions(autoCorrect = false),
-                value = location,
-                onValueChange = { location = it },
-                label = { Text("Location (optional)") },
-                singleLine = true,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .bringIntoViewRequester(locationBiv)
-                    .onFocusChanged {
-                        if (it.isFocused) scope.launch { locationBiv.bringIntoView() }
+                    value = location,
+                    onValueChange = { location = it },
+                    label = { Text("Location (optional)") },
+                    singleLine = true,
+                    modifier = Modifier
+                        .weight(1f)
+                        .bringIntoViewRequester(locationBiv)
+                        .onFocusChanged {
+                            if (it.isFocused) scope.launch { locationBiv.bringIntoView() }
+                        }
+                )
+                if (location.text.isNotBlank()) {
+                    IconButton(
+                        onClick = {
+                            val query = Uri.encode(location.text.trim())
+                            val intent = Intent(
+                                Intent.ACTION_VIEW,
+                                Uri.parse("geo:0,0?q=$query")
+                            )
+                            if (intent.resolveActivity(context.packageManager) != null) {
+                                context.startActivity(intent)
+                            } else {
+                                scope.launch {
+                                    snackbarHostState.showSnackbar("No maps app installed")
+                                }
+                            }
+                        }
+                    ) {
+                        LocationPinIcon(tint = MaterialTheme.colorScheme.primary)
                     }
-            )
-            OutlinedTextField(
-                    keyboardOptions = KeyboardOptions(autoCorrect = false),
+                }
+            }
+            // v1.1.0: BasicTextField + DecorationBox instead of
+            // OutlinedTextField. Material3 1.2 has no onTextLayout on
+            // OutlinedTextField (added in 1.3.0), and the cursor-based
+            // auto-scroll needs the text layout result — BasicTextField
+            // reports it. DecorationBox is the same decoration
+            // OutlinedTextField uses internally (border, floating
+            // label, colors), so the field looks identical; the shared
+            // interaction source is what drives the focused border.
+            val descriptionInteraction = remember { MutableInteractionSource() }
+            val descriptionColors = OutlinedTextFieldDefaults.colors()
+            BasicTextField(
+                keyboardOptions = KeyboardOptions(autoCorrect = false),
                 value = description,
-                onValueChange = { description = it },
-                label = { Text("Details / report (optional)") },
+                onValueChange = {
+                    description = it
+                    scrollDescriptionCursorIntoView()
+                    requestDescriptionScrollReassert()
+                },
+                onTextLayout = { descriptionLayout = it },
+                // v1.1.1: explicit textStyle — without it BasicTextField
+                // uses TextStyle.Default (smaller, black), which is
+                // what the v1.1.0 swap broke. bodyLarge is the
+                // theme-scaled style OutlinedTextField used to supply,
+                // onSurface the Settings font color.
+                textStyle = MaterialTheme.typography.bodyLarge.copy(
+                    color = MaterialTheme.colorScheme.onSurface
+                ),
                 minLines = 3,
+                interactionSource = descriptionInteraction,
+                cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                decorationBox = { innerTextField ->
+                    OutlinedTextFieldDefaults.DecorationBox(
+                        value = description.text,
+                        innerTextField = innerTextField,
+                        enabled = true,
+                        singleLine = false,
+                        visualTransformation = VisualTransformation.None,
+                        interactionSource = descriptionInteraction,
+                        label = { Text("Details / report (optional)") },
+                        colors = descriptionColors
+                    )
+                },
                 modifier = Modifier
                     .fillMaxWidth()
-                    .bringIntoViewRequester(descriptionBiv)
+                    .onGloballyPositioned { descriptionFieldCoords = it }
                     .onFocusChanged {
-                        // v0.17.1: the foundation scrolls the focused field
-                        // just above the keyboard (single bottom inset, no
-                        // panning) — no hand-rolled coordinate math.
-                        if (it.isFocused) scope.launch { descriptionBiv.bringIntoView() }
+                        // v1.1.0: focus scrolls the CURSOR into view
+                        // (same logic as typing) — the old
+                        // bring-into-view pulled the whole field up
+                        // and could hide the cursor at its bottom.
+                        descriptionFocused = it.isFocused
+                        if (it.isFocused) {
+                            scrollDescriptionCursorIntoView()
+                            requestDescriptionScrollReassert()
+                        }
                     }
             )
 

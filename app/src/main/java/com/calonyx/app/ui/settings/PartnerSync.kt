@@ -215,12 +215,25 @@ suspend fun buildSyncDelta(
 // --- delta applying ---
 
 /**
- * Applies an incoming delta with last-writer-wins merge, keyed by UID.
+ * Applies an incoming delta with category-level merge (v1.1.0), keyed
+ * by UID.
  *
  * Rules (documented for Master):
  * - Unknown UID → insert.
- * - Known UID → newer updatedAt wins; exact tie → the lexicographically
- *   larger canonical serialization wins (deterministic on both sides).
+ * - Known UID → per-category merge: for each of the five categories
+ *   (Title; start/end + type; Location; Status; Details) the newer
+ *   stamp wins; on an exact stamp tie the lexicographically larger
+ *   canonical category value wins (deterministic on both sides). A
+ *   record predating category stamps (no X-CALONYX-*-AT properties)
+ *   falls back to whole-row behavior: every category stamps at its
+ *   updatedAt. The row's updatedAt becomes the max of the two sides
+ *   when any category is taken.
+ * - Contact links merge as their own dimension: the incoming link set
+ *   is applied whenever it differs from the local one, even when no
+ *   category changed (before v1.1.0 a link change only propagated when
+ *   the whole row won, so a newer local row silently dropped the
+ *   partner's link change). With syncContacts off, a row written from
+ *   the partner carries no links, as before.
  * - Incoming tombstone vs local record → newer timestamp wins; on exact
  *   tie the tombstone wins (its 'T' marker sorts after records).
  * - Incoming record vs local tombstone → record wins only if strictly
@@ -307,6 +320,10 @@ suspend fun applySyncDelta(
             else -> EventStatus.UNMARKED
         }
         val local = repo.getEventByIcalUid(p.uid)
+        // v1.1.0: a 0 category stamp means the sender predates category
+        // stamps — fall back to the row's updatedAt for that category,
+        // i.e. whole-row behavior against an old version.
+        fun eff(stamp: Long): Long = if (stamp != 0L) stamp else p.updatedAt
         val incoming = Event(
             id = local?.id ?: 0L,
             title = p.title.ifBlank { "Synced event" },
@@ -319,34 +336,54 @@ suspend fun applySyncDelta(
             icalUid = p.uid,
             recurrenceRule = p.rrule,
             seriesId = p.seriesId,
-            updatedAt = p.updatedAt
+            updatedAt = p.updatedAt,
+            titleUpdatedAt = eff(p.titleAt),
+            dateTimeUpdatedAt = eff(p.dateTimeAt),
+            locationUpdatedAt = eff(p.locationAt),
+            statusUpdatedAt = eff(p.statusAt),
+            detailsUpdatedAt = eff(p.detailsAt)
         )
-        val shouldWrite = when {
-            local == null -> true
-            p.updatedAt > local.updatedAt -> true
-            p.updatedAt == local.updatedAt &&
-                canonicalEvent(incoming) > canonicalEvent(local) -> true
-            else -> false
-        }
-        if (!shouldWrite) continue
-        val eventId = if (local == null) {
+        // Category merge: new rows insert whole; known rows take the
+        // newest value per category (see mergeEventCategories).
+        val eventId: Long
+        var wrote = false
+        if (local == null) {
             repo.writeEventForSync(incoming.copy(id = 0L))
             // writeEventForSync returns Unit; fetch the new id by UID.
-            repo.getEventByIcalUid(p.uid)?.id ?: continue
+            eventId = repo.getEventByIcalUid(p.uid)?.id ?: continue
+            wrote = true
         } else {
-            repo.writeEventForSync(incoming)
-            local.id
+            val merged = mergeEventCategories(local, incoming)
+            if (merged != local) {
+                repo.writeEventForSync(merged)
+                wrote = true
+            }
+            eventId = local.id
         }
+        // Contact links merge as their own dimension (v1.1.0): apply
+        // whenever the incoming set differs, even if no category
+        // changed — a link change used to need a whole-row win to
+        // propagate, so a newer local row silently dropped it.
+        var linksChanged = false
         if (syncContacts) {
             val contactIds = p.contactUids.mapNotNull {
                 repo.getContactByVcardUid(it)?.id
             }
-            repo.setEventContactLinks(eventId, contactIds)
-        } else {
+            val currentIds = repo.getContactRefsForEvents(listOf(eventId))
+                .map { it.contactId }.toSet()
+            if (contactIds.toSet() != currentIds) {
+                repo.setEventContactLinks(eventId, contactIds)
+                linksChanged = true
+            }
+        } else if (wrote) {
+            // Sync-contacts off: a row written from the partner carries
+            // no links, as before.
             repo.setEventContactLinks(eventId, emptyList())
         }
-        evApplied++
-        appliedEventUids.add(p.uid)
+        if (wrote || linksChanged) {
+            evApplied++
+            appliedEventUids.add(p.uid)
+        }
     }
 
     if (syncContacts && !vcf.isNullOrEmpty()) {
@@ -390,13 +427,71 @@ suspend fun applySyncDelta(
     AppliedCounts(evApplied, coApplied, toApplied, maxTs)
 }
 
-/** Canonical serialization for the deterministic tiebreak (events). */
-private fun canonicalEvent(e: Event): String = listOf(
-    e.icalUid.orEmpty(), e.startTime.toString(), e.endTime.toString(),
-    e.title, e.description.orEmpty(), e.location.orEmpty(),
-    e.eventTypeId?.toString().orEmpty(), e.status.name,
-    e.seriesId.orEmpty(), e.recurrenceRule.orEmpty(), e.updatedAt.toString()
-).joinToString("\u0001")
+/**
+ * Category-level merge (v1.1.0): returns the row that keeps, per
+ * category, the value whose stamp is newer. On an exact stamp tie the
+ * lexicographically larger canonical category value wins (deterministic
+ * on both sides). Returns [local] unchanged when no category is taken
+ * from [incoming] — the caller writes only on a change, so a stale
+ * record never bumps updatedAt. The merged row's updatedAt is the max
+ * of the two sides, so the merged values propagate onward.
+ *
+ * The DateTime category covers startTime, endTime, eventTypeId, and
+ * the series link (seriesId/recurrenceRule): picking a type can move
+ * the end time, and detaching an instance clears the series link, so
+ * they travel as one unit.
+ */
+private fun mergeEventCategories(local: Event, incoming: Event): Event {
+    /** True when the incoming value of one category wins over the local one. */
+    fun incomingWins(localStamp: Long, localCanon: String, incomingStamp: Long, incomingCanon: String): Boolean = when {
+        incomingStamp > localStamp -> true
+        incomingStamp < localStamp -> false
+        else -> incomingCanon > localCanon
+    }
+    val dateTimeCanon: (Event) -> String = {
+        "${it.startTime}|${it.endTime}|${it.eventTypeId}|${it.seriesId}|${it.recurrenceRule}"
+    }
+    val takeTitle = incomingWins(
+        local.titleUpdatedAt, local.title,
+        incoming.titleUpdatedAt, incoming.title
+    )
+    val takeDateTime = incomingWins(
+        local.dateTimeUpdatedAt, dateTimeCanon(local),
+        incoming.dateTimeUpdatedAt, dateTimeCanon(incoming)
+    )
+    val takeLocation = incomingWins(
+        local.locationUpdatedAt, local.location.orEmpty(),
+        incoming.locationUpdatedAt, incoming.location.orEmpty()
+    )
+    val takeStatus = incomingWins(
+        local.statusUpdatedAt, local.status.name,
+        incoming.statusUpdatedAt, incoming.status.name
+    )
+    val takeDetails = incomingWins(
+        local.detailsUpdatedAt, local.description.orEmpty(),
+        incoming.detailsUpdatedAt, incoming.description.orEmpty()
+    )
+    if (!takeTitle && !takeDateTime && !takeLocation && !takeStatus && !takeDetails) {
+        return local
+    }
+    return local.copy(
+        title = if (takeTitle) incoming.title else local.title,
+        titleUpdatedAt = if (takeTitle) incoming.titleUpdatedAt else local.titleUpdatedAt,
+        startTime = if (takeDateTime) incoming.startTime else local.startTime,
+        endTime = if (takeDateTime) incoming.endTime else local.endTime,
+        eventTypeId = if (takeDateTime) incoming.eventTypeId else local.eventTypeId,
+        seriesId = if (takeDateTime) incoming.seriesId else local.seriesId,
+        recurrenceRule = if (takeDateTime) incoming.recurrenceRule else local.recurrenceRule,
+        dateTimeUpdatedAt = if (takeDateTime) incoming.dateTimeUpdatedAt else local.dateTimeUpdatedAt,
+        location = if (takeLocation) incoming.location else local.location,
+        locationUpdatedAt = if (takeLocation) incoming.locationUpdatedAt else local.locationUpdatedAt,
+        status = if (takeStatus) incoming.status else local.status,
+        statusUpdatedAt = if (takeStatus) incoming.statusUpdatedAt else local.statusUpdatedAt,
+        description = if (takeDetails) incoming.description else local.description,
+        detailsUpdatedAt = if (takeDetails) incoming.detailsUpdatedAt else local.detailsUpdatedAt,
+        updatedAt = maxOf(local.updatedAt, incoming.updatedAt)
+    )
+}
 
 /** Canonical serialization for the deterministic tiebreak (contacts). */
 private fun canonicalContact(c: Contact): String = listOf(

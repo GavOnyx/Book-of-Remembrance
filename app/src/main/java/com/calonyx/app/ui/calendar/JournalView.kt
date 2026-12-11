@@ -6,6 +6,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -34,7 +35,7 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TimePicker
@@ -50,10 +51,16 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -72,6 +79,7 @@ import com.calonyx.app.ui.toMillisAt
 import java.time.Instant
 import java.time.LocalTime
 import java.time.ZoneId
+import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -232,43 +240,90 @@ private fun JournalCard(
             onUpdateEvent(event.copy(description = saved))
         }
     }
-    // v0.20.3: keyboard scrolling, done explicitly with the list's own
-    // API. The v0.20.2 BringIntoViewRequester approach never moved
-    // this LazyColumn (adjustResize is confirmed in the manifest, so
-    // the window mode isn't the cause). Instead the card measures
-    // itself against the viewport: if the card's bottom sits below
-    // the viewport end (i.e. under the keyboard), scroll by exactly
-    // the overlap. Triggers: field focus, keyboard opening while a
-    // field is focused, and text change while focused (so newlines
-    // being typed scroll into view). Each check re-measures, so it
-    // self-corrects per keystroke.
     var titleFocused by remember { mutableStateOf(false) }
     var detailsFocused by remember { mutableStateOf(false) }
+    // v1.1.0: keyboard scrolling follows the CURSOR, not the card's
+    // bottom. The v0.20.3 scrollCardIntoView kept the card's bottom at
+    // the keyboard's top edge, so editing text near the top of a long
+    // details field yanked the view to the bottom line and hid what was
+    // being typed (video-confirmed). Now, on typing, the list scrolls
+    // by the minimal amount that puts the cursor's line fully visible
+    // plus half a line of padding: cursor above the visible area goes
+    // near the top, cursor below goes near the bottom of the
+    // keyboard-shortened visible area. If the cursor is already visible
+    // nothing scrolls, so manual scrolling is never fought. The
+    // triggers are the same as before (field focus, keyboard opening
+    // while a field is focused, text change, and cursor moves) — only
+    // the target changed.
+    var cardCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    var titleFieldCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    var titleLayout by remember { mutableStateOf<TextLayoutResult?>(null) }
+    var detailsFieldCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    var detailsLayout by remember { mutableStateOf<TextLayoutResult?>(null) }
     val density = LocalDensity.current
     val imeBottom = WindowInsets.ime.getBottom(density)
-    fun scrollCardIntoView() {
+    fun scrollCursorIntoView(
+        fieldCoords: LayoutCoordinates?,
+        layout: TextLayoutResult?,
+        selectionStart: Int
+    ) {
+        val card = cardCoords ?: return
+        val field = fieldCoords ?: return
+        val textLayout = layout ?: return
         val info = listState.layoutInfo
         val item = info.visibleItemsInfo.firstOrNull { it.key == event.id } ?: return
+        // Cursor rect in the text layout's coordinates; the layout sits
+        // a few dp below the field's top edge (decoration padding) —
+        // the half-line padding below absorbs that small offset.
+        val cursor = textLayout.getCursorRect(
+            selectionStart.coerceIn(0, textLayout.layoutInput.text.length)
+        )
+        // The field's offset within the card is scroll-independent
+        // (both move together); the item offset puts it in list space.
+        val fieldTopInCard = field.positionInWindow().y - card.positionInWindow().y
+        val cursorTop = item.offset + fieldTopInCard + cursor.top
+        val cursorBottom = item.offset + fieldTopInCard + cursor.bottom
+        val halfLine = (cursor.bottom - cursor.top) / 2
         // v0.20.6: viewportEndOffset is the layout size minus the TOP
         // padding only — the bottom content padding still counts as
         // "visible" to it. Since v0.20.5 that padding holds the
-        // keyboard overlap, so a card growing behind the keyboard
-        // measured as visible and typing never scrolled. The real
-        // visible end is the keyboard's top edge: viewport end minus
-        // the keyboard overlap.
-        val visibleEnd = info.viewportEndOffset - keyboardOverlapPx
-        val overflow = (item.offset + item.size) - visibleEnd
+        // keyboard overlap, so the real visible end is the keyboard's
+        // top edge: viewport end minus the keyboard overlap.
+        val visibleStart = info.viewportStartOffset.toFloat()
+        val visibleEnd = (info.viewportEndOffset - keyboardOverlapPx).toFloat()
+        val delta = when {
+            cursorBottom + halfLine > visibleEnd ->
+                (cursorBottom + halfLine - visibleEnd).roundToInt()
+            cursorTop - halfLine < visibleStart ->
+                (cursorTop - halfLine - visibleStart).roundToInt()
+            else -> return
+        }
+        if (delta == 0) return
         // Direct jump (no nested-scroll dispatch, so the search
-        // collapse can never eat it): move content up by the overlap.
-        if (overflow > 0) scope.launch {
+        // collapse can never eat it): move content by the overlap.
+        scope.launch {
             listState.scrollToItem(
                 listState.firstVisibleItemIndex,
-                listState.firstVisibleItemScrollOffset + overflow
+                listState.firstVisibleItemScrollOffset + delta
             )
         }
     }
+    fun scrollTitleCursorIntoView() =
+        scrollCursorIntoView(titleFieldCoords, titleLayout, titleText.selection.start)
+    fun scrollDetailsCursorIntoView() =
+        scrollCursorIntoView(detailsFieldCoords, detailsLayout, detailsText.selection.start)
     LaunchedEffect(imeBottom) {
-        if (imeBottom > 0 && (titleFocused || detailsFocused)) scrollCardIntoView()
+        if (imeBottom > 0 && titleFocused) scrollTitleCursorIntoView()
+        if (imeBottom > 0 && detailsFocused) scrollDetailsCursorIntoView()
+    }
+    // A tap that only moves the cursor (no typing) still brings it
+    // into view; a cursor move alone never fights manual scrolling
+    // because the scroll above is a no-op while the cursor is visible.
+    LaunchedEffect(titleText.selection) {
+        if (titleFocused) scrollTitleCursorIntoView()
+    }
+    LaunchedEffect(detailsText.selection) {
+        if (detailsFocused) scrollDetailsCursorIntoView()
     }
     LaunchedEffect(showPicker) {
         if (showPicker) pickerSelected = onLoadContactIds(event.id)
@@ -277,6 +332,7 @@ private fun JournalCard(
     Card(
         modifier = modifier
             .fillMaxWidth()
+            .onGloballyPositioned { cardCoords = it }
             .padding(horizontal = 16.dp, vertical = 6.dp),
         shape = RectangleShape,
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
@@ -363,8 +419,9 @@ private fun JournalCard(
                         value = titleText,
                         onValueChange = {
                             titleText = it
-                            if (titleFocused) scrollCardIntoView()
+                            if (titleFocused) scrollTitleCursorIntoView()
                         },
+                        onTextLayout = { titleLayout = it },
                         textStyle = MaterialTheme.typography.titleMedium.copy(
                             color = MaterialTheme.colorScheme.onSurface
                         ),
@@ -382,9 +439,10 @@ private fun JournalCard(
                             }
                         },
                         modifier = Modifier.weight(1f)
+                            .onGloballyPositioned { titleFieldCoords = it }
                             .onFocusChanged {
                                 titleFocused = it.isFocused
-                                if (it.isFocused) scrollCardIntoView()
+                                if (it.isFocused) scrollTitleCursorIntoView()
                             }
                     )
                     // Type dropdown, with a chevron so it reads as one.
@@ -488,19 +546,52 @@ private fun JournalCard(
                 // v0.20.1: a blank field stays one line tall and grows
                 // as text is typed — an event with no details no longer
                 // pays 96dp of vertical space for the privilege.
-                OutlinedTextField(
+                // v1.1.0: BasicTextField + DecorationBox instead of
+                // OutlinedTextField — same reason as the editor's
+                // Details field (Material3 1.2 has no onTextLayout on
+                // OutlinedTextField, and the cursor scroll needs the
+                // text layout result). DecorationBox is the same
+                // decoration OutlinedTextField uses internally, so the
+                // field looks identical.
+                val detailsInteraction = remember { MutableInteractionSource() }
+                val detailsColors = OutlinedTextFieldDefaults.colors()
+                BasicTextField(
                     keyboardOptions = KeyboardOptions(autoCorrect = false),
                     value = detailsText,
                     onValueChange = {
                         detailsText = it
-                        if (detailsFocused) scrollCardIntoView()
+                        if (detailsFocused) scrollDetailsCursorIntoView()
                     },
-                    placeholder = { Text("Add details…") },
+                    onTextLayout = { detailsLayout = it },
+                    // v1.1.1: explicit textStyle — without it
+                    // BasicTextField uses TextStyle.Default (smaller,
+                    // black), which is what the v1.1.0 swap broke.
+                    // bodyLarge is the theme-scaled style
+                    // OutlinedTextField used to supply, onSurface the
+                    // Settings font color.
+                    textStyle = MaterialTheme.typography.bodyLarge.copy(
+                        color = MaterialTheme.colorScheme.onSurface
+                    ),
                     minLines = 1,
+                    interactionSource = detailsInteraction,
+                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                    decorationBox = { innerTextField ->
+                        OutlinedTextFieldDefaults.DecorationBox(
+                            value = detailsText.text,
+                            innerTextField = innerTextField,
+                            enabled = true,
+                            singleLine = false,
+                            visualTransformation = VisualTransformation.None,
+                            interactionSource = detailsInteraction,
+                            placeholder = { Text("Add details…") },
+                            colors = detailsColors
+                        )
+                    },
                     modifier = Modifier.fillMaxWidth()
+                        .onGloballyPositioned { detailsFieldCoords = it }
                         .onFocusChanged {
                             detailsFocused = it.isFocused
-                            if (it.isFocused) scrollCardIntoView()
+                            if (it.isFocused) scrollDetailsCursorIntoView()
                         }
                 )
             }

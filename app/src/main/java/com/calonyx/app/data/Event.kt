@@ -52,5 +52,25 @@ data class Event(
      * Powers M16 partner sync: deltas are records with updatedAt newer
      * than the partner's sync cursor; conflicts resolve last-writer-wins.
      */
-    val updatedAt: Long = 0
+    val updatedAt: Long = 0,
+    /**
+     * Per-category modification times (v1.1.0 category-level sync merge).
+     * Each of the five sync categories carries its own stamp so a sync
+     * can take the newest value per category instead of the newest whole
+     * row: [titleUpdatedAt] for the title; [dateTimeUpdatedAt] for the
+     * start/end times AND the event type (one category — picking a type
+     * can move the end time via its default duration, and detaching a
+     * recurring instance clears the series link, so times, type, and
+     * series travel together); [locationUpdatedAt] for the location;
+     * [statusUpdatedAt] for the status; [detailsUpdatedAt] for the
+     * description. Stamped by [CalOnyxRepository.saveEvent] /
+     * [CalOnyxRepository.updateEvent] by diffing against the stored row,
+     * so every save path stamps exactly the categories it touched.
+     * Rows created before v1.1.0 backfill from updatedAt (v14 migration).
+     */
+    val titleUpdatedAt: Long = 0,
+    val dateTimeUpdatedAt: Long = 0,
+    val locationUpdatedAt: Long = 0,
+    val statusUpdatedAt: Long = 0,
+    val detailsUpdatedAt: Long = 0
 )

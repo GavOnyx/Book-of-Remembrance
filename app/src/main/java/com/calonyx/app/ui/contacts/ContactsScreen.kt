@@ -32,6 +32,7 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.ui.text.input.TextFieldValue
@@ -127,6 +128,7 @@ fun ContactsScreen(
             val result = snackbarHostState.showSnackbar(
                 message = "Contact deleted",
                 actionLabel = "Undo",
+                withDismissAction = true,
                 duration = SnackbarDuration.Long
             )
             if (result == SnackbarResult.ActionPerformed) viewModel.undoDelete()
@@ -299,6 +301,16 @@ fun ContactsScreen(
                 onValueChange = { queryField = it; viewModel.searchQuery.value = it.text },
                 placeholder = { Text("Search contacts") },
                 singleLine = true,
+                trailingIcon = {
+                    if (queryField.text.isNotEmpty()) {
+                        IconButton(onClick = {
+                            queryField = TextFieldValue("")
+                            viewModel.searchQuery.value = ""
+                        }) {
+                            Text("✕", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                },
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)
             )
             if (contacts.isEmpty()) {

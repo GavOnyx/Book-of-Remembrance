@@ -62,11 +62,18 @@ data class EventLayout(
 fun layoutDayEvents(events: List<EventDisplay>): List<EventLayout> {
     if (events.isEmpty()) return emptyList()
     val sorted = events.sortedBy { it.event.startTime }
+    // v1.1.1: a zero-duration event (end == start) occupies its start
+    // instant — give it an effective end of start + 1ms for the
+    // overlap tests below, so it clusters with another event at the
+    // same instant whether it sorts first or second. Back-to-back
+    // events still stay separate: a normal event's end is unchanged,
+    // so 10:15 < 10:15 is still false.
+    val effectiveEnd = { e: EventDisplay -> maxOf(e.event.endTime, e.event.startTime + 1) }
     // Cluster: events connected through overlaps.
     val clusters = mutableListOf<MutableList<EventDisplay>>()
     for (e in sorted) {
         val last = clusters.lastOrNull()
-        if (last != null && e.event.startTime < last.maxOf { it.event.endTime }) {
+        if (last != null && e.event.startTime < last.maxOf { effectiveEnd(it) }) {
             last.add(e)
         } else {
             clusters.add(mutableListOf(e))
@@ -76,12 +83,15 @@ fun layoutDayEvents(events: List<EventDisplay>): List<EventLayout> {
         val columnEndTimes = mutableListOf<Long>()
         val assignment = mutableMapOf<Long, Int>()
         for (e in cluster.sortedBy { it.event.startTime }) {
+            // The free-slot test uses the effective end too, or a
+            // zero-duration event would hand its column to the next
+            // event at the same instant and the two would occlude.
             val free = columnEndTimes.indexOfFirst { it <= e.event.startTime }
             if (free >= 0) {
-                columnEndTimes[free] = e.event.endTime
+                columnEndTimes[free] = effectiveEnd(e)
                 assignment[e.event.id] = free
             } else {
-                columnEndTimes.add(e.event.endTime)
+                columnEndTimes.add(effectiveEnd(e))
                 assignment[e.event.id] = columnEndTimes.size - 1
             }
         }

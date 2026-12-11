@@ -11,10 +11,12 @@ import com.calonyx.app.data.Contact
 import com.calonyx.app.data.Event
 import com.calonyx.app.data.EventStatus
 import com.calonyx.app.data.StatsMode
+import com.calonyx.app.data.StatsScope
 import com.calonyx.app.ui.EventDisplay
 import com.calonyx.app.ui.endOfDayMillis
 import com.calonyx.app.ui.millisAtHour
 import com.calonyx.app.ui.startOfDayMillis
+import com.calonyx.app.ui.toLocalDate
 import com.calonyx.app.ui.withTypes
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -40,15 +42,19 @@ data class DayFill(
 data class StatsSlice(
     val label: String,
     val color: Color,
-    /** Clipped-to-window milliseconds in the range. */
+    /** Millis in the range, clipped per the stats scope (day/window). */
     val millis: Long
 )
 
 /** Time breakdown for the Home stats section. */
 data class StatsData(
-    /** Event-type slices (only >0) plus "No type" and "Unused time". */
+    /** Event-type slices (only >0) plus "No type" and, except in events mode, "Unused time". */
     val slices: List<StatsSlice>,
-    /** Total fill-window millis across the range (the percentage denominator). */
+    /**
+     * The percentage denominator: total window millis across the range
+     * in fill-window/all-day mode, the sum of event-type millis in
+     * events mode (no unused slice there).
+     */
     val totalWindowMillis: Long,
     /** e.g. "Today" or "Last 8 days". */
     val rangeLabel: String
@@ -159,10 +165,10 @@ class HomeViewModel(private val repository: CalOnyxRepository) : ViewModel() {
     }
 
     /**
-     * Time breakdown per event type over the fill window, for today plus
-     * [AppSettings.statsPastDays] past days. Today is still in progress, so
-     * its window is clipped at "now". DID_NOT_HAPPEN events never count;
-     * the remainder of the window is the "Unused time" slice.
+     * Time breakdown per event type over today plus
+     * [AppSettings.statsPastDays] past days, per [AppSettings.statsScope].
+     * Today is still in progress, so its range is clipped at "now".
+     * DID_NOT_HAPPEN events never count.
      */
     @OptIn(ExperimentalCoroutinesApi::class)
     val stats: StateFlow<StatsData> =
@@ -202,7 +208,18 @@ class HomeViewModel(private val repository: CalOnyxRepository) : ViewModel() {
         settings: AppSettings,
         events: List<Event>
     ): ContactStatsData {
-        val inRange = events.filter { it.status != EventStatus.DID_NOT_HAPPEN }
+        // v1.1.2: the scope governs both modes. Events and all-day
+        // count every event; fill-window counts only events overlapping
+        // that day's fill window. (Contacts have no unused concept.)
+        val scope = StatsScope.fromValue(settings.statsScope)
+        val inRange = events.filter { e ->
+            if (e.status == EventStatus.DID_NOT_HAPPEN) return@filter false
+            if (scope != StatsScope.FILL_WINDOW) return@filter true
+            val day = e.startTime.toLocalDate()
+            val winStart = day.millisAtHour(settings.fillWindowStartHour)
+            val winEnd = day.millisAtHour(settings.fillWindowEndHour)
+            e.endTime > winStart && e.startTime < winEnd
+        }
         val refs = if (inRange.isEmpty()) emptyList()
         else repository.getContactRefsForEvents(inRange.map { it.id })
         val contactIdsByEvent = refs.groupBy({ it.eventId }, { it.contactId })
@@ -300,13 +317,22 @@ private fun unionMillis(intervals: List<Pair<Long, Long>>): Long {
 }
 
 /**
- * Sums per-event-type millis clipped to each day's fill window over today
- * plus [settings.statsPastDays] past days. Today's window ends at "now"
- * since the day is still in progress. Only types with >0 time get a slice;
- * events without a type share a "No type" slice. Per-type slices sum each
- * type's own time (an hour in two types counts for both); the "Unused time"
- * slice is the window minus the UNION of all event intervals, so overlaps
- * never double-count. Percentages are taken against the total window millis.
+ * Sums per-event-type millis over today plus [settings.statsPastDays]
+ * past days, per [AppSettings.statsScope]. Today's range ends at "now"
+ * since the day is still in progress. Only types with >0 time get a
+ * slice; events without a type share a "No type" slice. Per-type slices
+ * sum each type's own time (an hour in two types counts for both).
+ *
+ * - EVENTS: events are clipped to the day (00:00–24:00) and the
+ *   denominator is the sum of the type slices — the types are compared
+ *   against each other and there is NO "Unused time" slice, since
+ *   untracked time simply isn't recorded.
+ * - FILL_WINDOW: the pre-v1.1.0 behavior — per-type millis clipped to
+ *   each day's fill window, denominator = total fill-window time, and
+ *   the "Unused time" slice is the window minus the UNION of all event
+ *   intervals, so overlaps never double-count.
+ * - ALL_DAY: the v1.1.0 all-events behavior — whole days 00:00–24:00,
+ *   denominator = total day time, unused slice included the same way.
  */
 private fun computeStats(
     today: LocalDate,
@@ -315,16 +341,26 @@ private fun computeStats(
     types: List<com.calonyx.app.data.EventType>
 ): StatsData {
     val now = System.currentTimeMillis()
+    val scope = StatsScope.fromValue(settings.statsScope)
     val perType = mutableMapOf<Long?, Long>()
     var totalWindow = 0L
     var usedUnion = 0L
     for (d in 0..settings.statsPastDays) {
         val date = today.minusDays(d.toLong())
-        val winStart = date.millisAtHour(settings.fillWindowStartHour)
-        var winEnd = date.millisAtHour(settings.fillWindowEndHour)
+        // v1.1.2: events and all-day modes measure against the whole day;
+        // fill-window mode keeps the old window. Either way today ends
+        // at "now" since the day is still in progress.
+        val winStart = when (scope) {
+            StatsScope.FILL_WINDOW -> date.millisAtHour(settings.fillWindowStartHour)
+            StatsScope.EVENTS, StatsScope.ALL_DAY -> date.startOfDayMillis()
+        }
+        var winEnd = when (scope) {
+            StatsScope.FILL_WINDOW -> date.millisAtHour(settings.fillWindowEndHour)
+            StatsScope.EVENTS, StatsScope.ALL_DAY -> date.endOfDayMillis()
+        }
         if (d == 0) winEnd = minOf(winEnd, now)
         if (winEnd <= winStart) continue
-        totalWindow += winEnd - winStart
+        if (scope != StatsScope.EVENTS) totalWindow += winEnd - winStart
         val intervals = mutableListOf<Pair<Long, Long>>()
         for (e in events) {
             if (e.status == EventStatus.DID_NOT_HAPPEN) continue
@@ -335,7 +371,7 @@ private fun computeStats(
                 intervals.add(s to en)
             }
         }
-        usedUnion += unionMillis(intervals)
+        if (scope != StatsScope.EVENTS) usedUnion += unionMillis(intervals)
     }
     val byId = types.associateBy { it.id }
     val slices = mutableListOf<StatsSlice>()
@@ -350,15 +386,20 @@ private fun computeStats(
             )
         )
     }
-    // Unused time always appears so the chart reads against the full window.
-    slices.add(
-        StatsSlice(
-            label = "Unused time",
-            color = Color(0xFF616161),
-            millis = (totalWindow - usedUnion).coerceAtLeast(0L)
+    // v1.1.2: in events mode the denominator is the sum of the type
+    // slices and there is no unused slice; the other modes measure
+    // against the window and always show the unused remainder.
+    val total = if (scope == StatsScope.EVENTS) perType.values.sum() else totalWindow
+    if (scope != StatsScope.EVENTS) {
+        slices.add(
+            StatsSlice(
+                label = "Unused time",
+                color = Color(0xFF616161),
+                millis = (totalWindow - usedUnion).coerceAtLeast(0L)
+            )
         )
-    )
+    }
     val rangeLabel = if (settings.statsPastDays == 0) "Today"
     else "Last ${settings.statsPastDays + 1} days"
-    return StatsData(slices, totalWindow, rangeLabel)
+    return StatsData(slices, total, rangeLabel)
 }

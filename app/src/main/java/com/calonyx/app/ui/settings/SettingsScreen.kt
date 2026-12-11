@@ -32,10 +32,13 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExposedDropdownMenuBox
+import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SnackbarHost
@@ -64,6 +67,7 @@ import com.calonyx.app.BuildConfig
 import com.calonyx.app.data.CalOnyxRepository
 import com.calonyx.app.data.ContactSort
 import com.calonyx.app.data.Partner
+import com.calonyx.app.data.StatsScope
 import com.calonyx.app.data.EventType
 import com.calonyx.app.data.RelationshipTag
 import com.calonyx.app.data.ThemeSettings
@@ -184,6 +188,7 @@ fun SettingsScreen(
 
     var expandedColor by remember { mutableStateOf<ThemeField?>(null) }
     var showThemeMenu by remember { mutableStateOf(false) }
+    var showStatsScopeMenu by remember { mutableStateOf(false) }
     var showDefaultSortMenu by remember { mutableStateOf(false) }
     var showAddType by remember { mutableStateOf(false) }
     var editType by remember { mutableStateOf<EventType?>(null) }
@@ -554,6 +559,56 @@ fun SettingsScreen(
                         Text("+", style = MaterialTheme.typography.headlineSmall)
                     }
                 }
+                // v1.1.2: stats scope dropdown (was the v1.1.0 all-events
+                // toggle). Mirrors the event editor's type dropdown:
+                // a read-only field showing the current choice, with the
+                // three options in a menu. Governs both the Types and
+                // Contacts stats modes.
+                Text(
+                    "Stats scope",
+                    style = MaterialTheme.typography.titleSmall,
+                    modifier = Modifier.padding(top = 8.dp, bottom = 4.dp)
+                )
+                ExposedDropdownMenuBox(
+                    expanded = showStatsScopeMenu,
+                    onExpandedChange = { showStatsScopeMenu = it },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    OutlinedTextField(
+                        value = StatsScope.fromValue(settings.statsScope).label,
+                        onValueChange = {},
+                        readOnly = true,
+                        trailingIcon = {
+                            ExposedDropdownMenuDefaults.TrailingIcon(expanded = showStatsScopeMenu)
+                        },
+                        colors = ExposedDropdownMenuDefaults.outlinedTextFieldColors(),
+                        modifier = Modifier
+                            .menuAnchor()
+                            .fillMaxWidth()
+                    )
+                    ExposedDropdownMenu(
+                        expanded = showStatsScopeMenu,
+                        onDismissRequest = { showStatsScopeMenu = false }
+                    ) {
+                        StatsScope.values().forEach { option ->
+                            DropdownMenuItem(
+                                text = { Text(option.label) },
+                                onClick = {
+                                    viewModel.saveAppSettings(
+                                        settings.copy(statsScope = option.value)
+                                    )
+                                    showStatsScopeMenu = false
+                                }
+                            )
+                        }
+                    }
+                }
+                Text(
+                    "Events only compares your recorded time; the other two show the unused time as well.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 4.dp, bottom = 4.dp)
+                )
                 HorizontalDivider(
                     color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f),
                     modifier = Modifier.padding(vertical = 4.dp)

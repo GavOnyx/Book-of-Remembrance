@@ -22,7 +22,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         Partner::class,
         Tombstone::class
     ],
-    version = 13,
+    version = 15,
     exportSchema = false
 )
 @TypeConverters(Converters::class)
@@ -319,6 +319,75 @@ abstract class CalOnyxDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * v13 → v14: v1.1.0.
+         * - Per-category sync stamps on events (five INTEGER columns).
+         *   Existing rows backfill every category from the row's
+         *   updatedAt, so pre-v1.1.0 data behaves exactly as before:
+         *   the first post-update sync still resolves whole-row.
+         * - `statsAllEvents` on app_settings (default 1 = all events);
+         *   the Stats toggle in Settings flips it to 0 for fill-window
+         *   only. Column default mirrors the entity default.
+         */
+        val MIGRATION_13_14 = object : Migration(13, 14) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "ALTER TABLE `events` ADD COLUMN `titleUpdatedAt` " +
+                        "INTEGER NOT NULL DEFAULT 0"
+                )
+                db.execSQL(
+                    "ALTER TABLE `events` ADD COLUMN `dateTimeUpdatedAt` " +
+                        "INTEGER NOT NULL DEFAULT 0"
+                )
+                db.execSQL(
+                    "ALTER TABLE `events` ADD COLUMN `locationUpdatedAt` " +
+                        "INTEGER NOT NULL DEFAULT 0"
+                )
+                db.execSQL(
+                    "ALTER TABLE `events` ADD COLUMN `statusUpdatedAt` " +
+                        "INTEGER NOT NULL DEFAULT 0"
+                )
+                db.execSQL(
+                    "ALTER TABLE `events` ADD COLUMN `detailsUpdatedAt` " +
+                        "INTEGER NOT NULL DEFAULT 0"
+                )
+                db.execSQL(
+                    "UPDATE `events` SET " +
+                        "`titleUpdatedAt` = `updatedAt`, " +
+                        "`dateTimeUpdatedAt` = `updatedAt`, " +
+                        "`locationUpdatedAt` = `updatedAt`, " +
+                        "`statusUpdatedAt` = `updatedAt`, " +
+                        "`detailsUpdatedAt` = `updatedAt`"
+                )
+                db.execSQL(
+                    "ALTER TABLE `app_settings` ADD COLUMN `statsAllEvents` " +
+                        "INTEGER NOT NULL DEFAULT 1"
+                )
+            }
+        }
+
+        /**
+         * v14 → v15: v1.1.2.
+         * - `statsScope` on app_settings ("events"/"fillWindow"/"allDay",
+         *   default "events"): replaces the v1.1.0 `statsAllEvents`
+         *   toggle with a three-option dropdown. Every existing row is
+         *   backfilled to "events" — the new declared default — so the
+         *   user's install gets events mode on upgrade. The retired
+         *   `statsAllEvents` column stays in the table, unread and
+         *   unwritten (no DROP COLUMN: SQLite on minSdk 26 devices is
+         *   too old for it, and a table rebuild is not worth the risk
+         *   for a dead column).
+         */
+        val MIGRATION_14_15 = object : Migration(14, 15) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "ALTER TABLE `app_settings` ADD COLUMN `statsScope` " +
+                        "TEXT NOT NULL DEFAULT 'events'"
+                )
+                db.execSQL("UPDATE `app_settings` SET `statsScope` = 'events'")
+            }
+        }
+
         fun getInstance(context: Context): CalOnyxDatabase =
             instance ?: synchronized(this) {
                 instance ?: Room.databaseBuilder(
@@ -329,7 +398,8 @@ abstract class CalOnyxDatabase : RoomDatabase() {
                     MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4,
                     MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7,
                     MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10,
-                    MIGRATION_10_11, MIGRATION_11_12, MIGRATION_12_13
+                    MIGRATION_10_11, MIGRATION_11_12, MIGRATION_12_13,
+                    MIGRATION_13_14, MIGRATION_14_15
                 ).build().also { instance = it }
             }
     }

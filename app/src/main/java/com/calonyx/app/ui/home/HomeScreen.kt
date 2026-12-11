@@ -311,8 +311,9 @@ private fun formatHour(hour: Int): String {
 /**
  * Home stats section: a donut chart with a labeled legend over the
  * configured range, drawn with Canvas — no chart libraries. The
- * Types|Contacts toggle switches between time-per-event-type (percentages
- * of fill-window time) and per-contact interaction counts.
+ * Types|Contacts toggle switches between time-per-event-type
+ * (percentages against the selected stats scope) and per-contact
+ * interaction counts.
  */
 @Composable
 private fun StatsSection(

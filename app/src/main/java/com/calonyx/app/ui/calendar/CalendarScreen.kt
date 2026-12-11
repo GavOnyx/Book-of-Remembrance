@@ -88,6 +88,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import com.calonyx.app.data.AppSettings
 import com.calonyx.app.data.Event
@@ -107,10 +108,13 @@ import com.calonyx.app.ui.layoutDayEvents
 import com.calonyx.app.ui.millisAtHour
 import com.calonyx.app.ui.toUtcPickerMillis
 import com.calonyx.app.ui.utcPickerMillisToLocalDate
+import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.LocalTime
+import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
@@ -126,6 +130,24 @@ private fun snapTo15(millis: Long): Long {
     val r = millis % SNAP_MILLIS
     return millis - r + if (r >= SNAP_MILLIS / 2) SNAP_MILLIS else 0
 }
+
+/**
+ * One row of the search results list: a date header, or one event card.
+ * Headers group the (already newest-first) results by start date, same
+ * grouping and format as the contact timeline (v1.1.0).
+ */
+private sealed interface SearchResultRow {
+    data class Header(val label: String) : SearchResultRow
+    data class Event(val display: EventDisplay) : SearchResultRow
+}
+
+/** Date headings, same format as the journal export and contact timeline. */
+private val searchHeaderFmt = DateTimeFormatter.ofPattern("MMMM d, yyyy", Locale.ENGLISH)
+
+/** Start date of an event, in the device timezone. */
+private fun searchResultLabel(startTimeMillis: Long): String =
+    Instant.ofEpochMilli(startTimeMillis).atZone(ZoneId.systemDefault())
+        .toLocalDate().format(searchHeaderFmt)
 
 /** Outcome of a tile's pre-long-press tracking phase. */
 private enum class Phase1 { UP, MOVED, PINCH }
@@ -269,6 +291,9 @@ fun CalendarScreen(
             val result = snackbarHostState.showSnackbar(
                 message = if (n == 1) "Event deleted" else "$n events deleted",
                 actionLabel = "Undo",
+                // v1.1.0: dismissable — a Dismissed result falls through to
+                // clearUndo() below, same as timing out.
+                withDismissAction = true,
                 duration = SnackbarDuration.Long
             )
             if (result == SnackbarResult.ActionPerformed) viewModel.undoDelete()
@@ -413,6 +438,20 @@ fun CalendarScreen(
                     onValueChange = { queryField = it; viewModel.searchQuery.value = it.text },
                     placeholder = { Text("Search events") },
                     singleLine = true,
+                    // v1.1.0: clear button, shown only while there is a
+                    // query — same pattern as the contacts search. The
+                    // icon fits inside the field's height, so the measured
+                    // height driving the scroll collapse never changes.
+                    trailingIcon = {
+                        if (queryField.text.isNotEmpty()) {
+                            IconButton(onClick = {
+                                queryField = TextFieldValue("")
+                                viewModel.searchQuery.value = ""
+                            }) {
+                                Text("✕", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                    },
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 2.dp)
                         .onSizeChanged {
                             if (!searchMeasured) {
@@ -425,12 +464,51 @@ fun CalendarScreen(
                 )
             }
             if (query.isNotBlank()) {
+                // Date headers (v1.1.0): one header per date with results,
+                // in the existing newest-first order — same grouping and
+                // header style as the contact timeline.
+                val searchRows = buildList<SearchResultRow> {
+                    var lastLabel: String? = null
+                    results.forEach { display ->
+                        val label = searchResultLabel(display.event.startTime)
+                        if (label != lastLabel) {
+                            add(SearchResultRow.Header(label))
+                            lastLabel = label
+                        }
+                        add(SearchResultRow.Event(display))
+                    }
+                }
                 LazyColumn(
                     state = resultsListState,
                     modifier = Modifier.fillMaxSize()
                 ) {
-                    items(results, key = { it.event.id }) { display ->
-                        EventListItem(display = display, onClick = { onEditEvent(display.event.id) })
+                    items(
+                        searchRows,
+                        key = { row ->
+                            when (row) {
+                                is SearchResultRow.Header -> "header:${row.label}"
+                                is SearchResultRow.Event -> "event:${row.display.event.id}"
+                            }
+                        },
+                        contentType = { row ->
+                            when (row) {
+                                is SearchResultRow.Header -> "header"
+                                is SearchResultRow.Event -> "event"
+                            }
+                        }
+                    ) { row ->
+                        when (row) {
+                            is SearchResultRow.Header -> Text(
+                                row.label,
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 2.dp)
+                            )
+                            is SearchResultRow.Event -> EventListItem(
+                                display = row.display,
+                                onClick = { onEditEvent(row.display.event.id) }
+                            )
+                        }
                     }
                 }
             } else if (journalMode) {
@@ -921,12 +999,8 @@ private fun DayTimeline(
                         selected = selected,
                         dragging = isDragging,
                         dragStartMillis = dragStartMillis,
-                        // The contacts line only fits on taller tiles; short
-                        // ones keep title + time.
-                        showContacts = with(density) { cappedHeightPx.roundToInt().toDp() } >= 80.dp,
-                        // Below the old 28dp floor, the tile is too short
-                        // for title + time: title only, centered.
-                        compact = with(density) { cappedHeightPx.roundToInt().toDp() } < 28.dp,
+                        // v1.1.0: the tile measures its own height and
+                        // decides which lines fit — no caller thresholds.
                         modifier = Modifier
                             .offset { IntOffset(tileX, topPx.roundToInt()) }
                             .size(
@@ -994,13 +1068,48 @@ private fun EventTile(
     selected: Boolean,
     dragging: Boolean,
     dragStartMillis: Long,
-    showContacts: Boolean,
-    compact: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val event = display.event
+    // v1.1.0: which lines fit is measured from the tile's real height and
+    // the runtime typography — never from a fixed dp threshold. The theme
+    // scales font sizes (see scaledTypography) but leaves lineHeight at the
+    // Material3 default, so both heights are read live, not hard-coded.
+    val typography = MaterialTheme.typography
+    val density = LocalDensity.current
+    val titleLine = typography.labelMedium.lineHeight
+        .takeIf { it != TextUnit.Unspecified } ?: typography.labelMedium.fontSize
+    // Small lines run at 7/8 of their nominal height so all four lines fit
+    // an hour tile at default zoom: 16 + 14 + 14 + 14 = 58dp of lines in
+    // 60dp of content (64dp tile less 2dp padding top and bottom).
+    val smallLine = (typography.labelSmall.lineHeight
+        .takeIf { it != TextUnit.Unspecified } ?: typography.labelSmall.fontSize) * 0.875f
+    val titleLineDp = with(density) { titleLine.toDp().value }
+    val smallLineDp = with(density) { smallLine.toDp().value }
+    val verticalPadding = 2.dp
+    var tileHeightDp by remember { mutableStateOf(0.dp) }
+    // Title wrap (1–2 lines), measured from the stacked title only — the
+    // single-line title below never writes it, so the mode can't oscillate.
+    // A one-frame settle after a zoom or width change is acceptable.
+    var titleLines by remember { mutableStateOf(1) }
+    // Lines in priority order: title, start time, contacts, location. A
+    // line renders only when it and every line above it fit whole, so
+    // nothing ever renders half-cut. The small-line slots left after the
+    // title decide the mode: fewer than one slot means stacked title +
+    // time doesn't fit, and the tile falls back to a single line.
+    val contentDp = tileHeightDp.value - verticalPadding.value * 2f
+    val smallSlots = ((contentDp - titleLineDp * titleLines.toFloat()) / smallLineDp)
+        .toInt().coerceAtLeast(0)
+    val stacked = smallSlots >= 1
+    val hasContacts = display.contactNames.isNotEmpty()
+    val hasLocation = event.location?.isNotBlank() == true
+    val showContacts = stacked && hasContacts && smallSlots >= 2
+    val showLocation = stacked && hasLocation &&
+        smallSlots >= 2 + if (hasContacts) 1 else 0
     Card(
-        modifier = modifier,
+        modifier = modifier.onSizeChanged {
+            tileHeightDp = with(density) { it.height.toDp() }
+        },
         colors = CardDefaults.cardColors(
             containerColor = display.typeColor.copy(alpha = if (selected) 0.45f else 0.22f)
         ),
@@ -1026,8 +1135,10 @@ private fun EventTile(
                         shape = RoundedCornerShape(topStart = 2.dp, bottomStart = 2.dp)
                     )
             )
-            if (compact) {
-                // Too short for title + time: title only, centered.
+            if (!stacked) {
+                // Too short for stacked title + time: one line — status
+                // glyph, title, em dash, start time. No end time,
+                // contacts, or location.
                 Row(
                     modifier = Modifier
                         .weight(1f)
@@ -1040,7 +1151,8 @@ private fun EventTile(
                         modifier = Modifier.padding(end = 4.dp)
                     )
                     Text(
-                        text = event.title.ifBlank { "(untitled)" },
+                        // While dragging, show the live snapped time.
+                        text = "${event.title.ifBlank { "(untitled)" }} — ${formatTime(if (dragging) dragStartMillis else event.startTime)}",
                         style = MaterialTheme.typography.labelMedium,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -1049,53 +1161,56 @@ private fun EventTile(
                     )
                 }
             } else {
-        Column(modifier = Modifier.weight(1f).padding(horizontal = 6.dp, vertical = 4.dp)) {
-            // v0.18.0: status dot sits on the title line, immediately left
-            // of the title (was below it, next to the time).
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                StatusIndicator(
-                    status = event.status,
-                    modifier = Modifier.padding(end = 4.dp)
-                )
-                Text(
-                    text = event.title.ifBlank { "(untitled)" },
-                    style = MaterialTheme.typography.labelMedium,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    modifier = Modifier.weight(1f)
-                )
-            }
-            Text(
-                // While dragging, show the live snapped time.
-                text = formatTime(if (dragging) dragStartMillis else event.startTime),
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1
-            )
-            if (showContacts && display.contactNames.isNotEmpty()) {
-                Text(
-                    text = "with ${display.contactNames.joinToString(", ")}",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-            event.location?.takeIf { it.isNotBlank() }?.let {
-                Text(
-                    text = it,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-        } // Column (full tile)
-            } // else (non-compact)
+                Column(modifier = Modifier.weight(1f).padding(horizontal = 6.dp, vertical = verticalPadding)) {
+                    // v0.18.0: status dot sits on the title line, immediately left
+                    // of the title (was below it, next to the time).
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        StatusIndicator(
+                            status = event.status,
+                            modifier = Modifier.padding(end = 4.dp)
+                        )
+                        Text(
+                            text = event.title.ifBlank { "(untitled)" },
+                            style = MaterialTheme.typography.labelMedium,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.weight(1f),
+                            onTextLayout = { titleLines = it.lineCount.coerceIn(1, 2) }
+                        )
+                    }
+                    Text(
+                        // While dragging, show the live snapped time.
+                        text = formatTime(if (dragging) dragStartMillis else event.startTime),
+                        style = MaterialTheme.typography.labelSmall.copy(lineHeight = smallLine),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1
+                    )
+                    if (showContacts) {
+                        Text(
+                            text = "with ${display.contactNames.joinToString(", ")}",
+                            style = MaterialTheme.typography.labelSmall.copy(lineHeight = smallLine),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    if (showLocation) {
+                        event.location?.takeIf { it.isNotBlank() }?.let {
+                            Text(
+                                text = it,
+                                style = MaterialTheme.typography.labelSmall.copy(lineHeight = smallLine),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                } // Column (stacked tile)
+            } // else (stacked)
         } // Row (accent bar + content)
     } // Card
 }
