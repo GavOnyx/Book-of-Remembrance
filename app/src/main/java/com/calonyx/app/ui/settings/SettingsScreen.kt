@@ -522,7 +522,7 @@ fun SettingsScreen(
             item {
                 SectionHeader("Stats")
                 Text(
-                    "How many past days (plus today) the Home stats section looks back.",
+                    "How many days (including today) the Home stats section looks back. Minimum 1, meaning today only.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(bottom = 4.dp)
@@ -540,7 +540,7 @@ fun SettingsScreen(
                     )
                     TextButton(onClick = {
                         viewModel.saveAppSettings(
-                            settings.copy(statsPastDays = (settings.statsPastDays - 1).coerceIn(0, 30))
+                            settings.copy(statsPastDays = (settings.statsPastDays - 1).coerceIn(1, 30))
                         )
                     }) {
                         Text("−", style = MaterialTheme.typography.headlineSmall)
@@ -553,7 +553,7 @@ fun SettingsScreen(
                     )
                     TextButton(onClick = {
                         viewModel.saveAppSettings(
-                            settings.copy(statsPastDays = (settings.statsPastDays + 1).coerceIn(0, 30))
+                            settings.copy(statsPastDays = (settings.statsPastDays + 1).coerceIn(1, 30))
                         )
                     }) {
                         Text("+", style = MaterialTheme.typography.headlineSmall)

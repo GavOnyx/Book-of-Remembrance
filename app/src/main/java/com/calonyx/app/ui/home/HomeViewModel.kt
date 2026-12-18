@@ -71,15 +71,17 @@ data class ContactStatsSlice(
     val label: String,
     val color: Color,
     /** Number of events tallied for this row. */
-    val count: Long
+    val count: Long,
+    /** Total clipped duration in millis for this row. */
+    val millis: Long
 )
 
 /** Interaction counts for the Home stats section in Contacts mode. */
 data class ContactStatsData(
     /** Contact slices (only >0), most-interacted first, plus "Alone time". */
     val slices: List<ContactStatsSlice>,
-    /** Sum of all tallies (the donut denominator). */
-    val totalCount: Long,
+    /** Sum of all durations (the donut denominator). */
+    val totalMillis: Long,
     /** e.g. "Today" or "Last 8 days". */
     val rangeLabel: String
 ) {
@@ -126,17 +128,20 @@ class HomeViewModel(private val repository: CalOnyxRepository) : ViewModel() {
      */
     val unmarkedEvents: StateFlow<List<EventDisplay>> =
         combine(
-            repository.observeEventsInRange(
-                today.minusDays(1).startOfDayMillis(),
-                today.endOfDayMillis()
-            ),
+            appSettings,
             repository.observeEventTypes(),
             themeAccent
-        ) { events, types, accent ->
-            val now = System.currentTimeMillis()
-            events.filter { it.status == EventStatus.UNMARKED && it.startTime <= now }
-                .withTypes(types, accent)
-                .sortedByDescending { it.event.startTime }
+        ) { settings, types, accent ->
+            Triple(settings, types, accent)
+        }.flatMapLatest { (settings, types, accent) ->
+            val from = today.minusDays((settings.statsPastDays - 1).toLong()).startOfDayMillis()
+            repository.observeEventsInRange(from, today.endOfDayMillis())
+                .map { events ->
+                    val now = System.currentTimeMillis()
+                    events.filter { it.status == EventStatus.UNMARKED && it.startTime <= now }
+                        .withTypes(types, accent)
+                        .sortedByDescending { it.event.startTime }
+                }
         }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val appSettings: StateFlow<AppSettings> =
@@ -175,7 +180,7 @@ class HomeViewModel(private val repository: CalOnyxRepository) : ViewModel() {
         combine(appSettings, repository.observeEventTypes()) { settings, types ->
             settings to types
         }.flatMapLatest { (settings, types) ->
-            val from = today.minusDays(settings.statsPastDays.toLong()).startOfDayMillis()
+            val from = today.minusDays((settings.statsPastDays - 1).toLong()).startOfDayMillis()
             repository.observeEventsInRange(from, today.endOfDayMillis())
                 .map { events -> computeStats(today, settings, events, types) }
         }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), StatsData.EMPTY)
@@ -190,9 +195,9 @@ class HomeViewModel(private val repository: CalOnyxRepository) : ViewModel() {
     @OptIn(ExperimentalCoroutinesApi::class)
     val contactStats: StateFlow<ContactStatsData> =
         appSettings.flatMapLatest { settings ->
-            val from = today.minusDays(settings.statsPastDays.toLong()).startOfDayMillis()
+            val from = today.minusDays((settings.statsPastDays - 1).toLong()).startOfDayMillis()
             repository.observeEventsInRange(from, today.endOfDayMillis())
-                .map { events -> computeContactStats(settings, events) }
+                .map { events -> computeContactStats(today, settings, events) }
         }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), ContactStatsData.EMPTY)
 
     /** Persists the Stats Types|Contacts toggle. */
@@ -201,39 +206,74 @@ class HomeViewModel(private val repository: CalOnyxRepository) : ViewModel() {
     }
 
     /**
-     * Tallies per-contact interaction counts. Suspends for the link and
-     * contact lookups; called inside the [contactStats] flow.
+     * Tallies per-contact interaction counts **and** total time.
+     * An event linked to multiple contacts contributes its full (clipped)
+     * duration to every linked contact. DID_NOT_HAPPEN events never count.
+     * Ring chart is sized by time; legend shows "count | hours".
      */
     private suspend fun computeContactStats(
+        today: LocalDate,
         settings: AppSettings,
         events: List<Event>
     ): ContactStatsData {
-        // v1.1.2: the scope governs both modes. Events and all-day
-        // count every event; fill-window counts only events overlapping
-        // that day's fill window. (Contacts have no unused concept.)
+        val now = System.currentTimeMillis()
         val scope = StatsScope.fromValue(settings.statsScope)
-        val inRange = events.filter { e ->
-            if (e.status == EventStatus.DID_NOT_HAPPEN) return@filter false
-            if (scope != StatsScope.FILL_WINDOW) return@filter true
-            val day = e.startTime.toLocalDate()
-            val winStart = day.millisAtHour(settings.fillWindowStartHour)
-            val winEnd = day.millisAtHour(settings.fillWindowEndHour)
-            e.endTime > winStart && e.startTime < winEnd
-        }
-        val refs = if (inRange.isEmpty()) emptyList()
-        else repository.getContactRefsForEvents(inRange.map { it.id })
-        val contactIdsByEvent = refs.groupBy({ it.eventId }, { it.contactId })
+
+        // Collect per-contact count + millis, and alone-time equivalents
         val counts = mutableMapOf<Long, Long>()
-        var alone = 0L
-        for (e in inRange) {
-            val ids = contactIdsByEvent[e.id].orEmpty().distinct()
-            if (ids.isEmpty()) alone++
-            else ids.forEach { id -> counts[id] = (counts[id] ?: 0L) + 1L }
+        val millisMap = mutableMapOf<Long, Long>()
+        var aloneCount = 0L
+        var aloneMillis = 0L
+
+        for (d in 0 until settings.statsPastDays) {
+            val date = today.minusDays(d.toLong())
+            val winStart = when (scope) {
+                StatsScope.FILL_WINDOW -> date.millisAtHour(settings.fillWindowStartHour)
+                StatsScope.EVENTS, StatsScope.ALL_DAY -> date.startOfDayMillis()
+            }
+            var winEnd = when (scope) {
+                StatsScope.FILL_WINDOW -> date.millisAtHour(settings.fillWindowEndHour)
+                StatsScope.EVENTS, StatsScope.ALL_DAY -> date.endOfDayMillis()
+            }
+            if (d == 0) winEnd = minOf(winEnd, now)
+            if (winEnd <= winStart) continue
+
+            val dayEvents = events.filter { e ->
+                if (e.status == EventStatus.DID_NOT_HAPPEN) return@filter false
+                // Overlap with the window for this day
+                e.endTime > winStart && e.startTime < winEnd
+            }
+
+            val refs = if (dayEvents.isEmpty()) emptyList()
+            else repository.getContactRefsForEvents(dayEvents.map { it.id })
+            val contactIdsByEvent = refs.groupBy({ it.eventId }, { it.contactId })
+
+            for (e in dayEvents) {
+                val s = maxOf(e.startTime, winStart)
+                val en = minOf(e.endTime, winEnd)
+                if (en <= s) continue
+                val duration = en - s
+
+                val ids = contactIdsByEvent[e.id].orEmpty().distinct()
+                if (ids.isEmpty()) {
+                    aloneCount++
+                    aloneMillis += duration
+                } else {
+                    ids.forEach { id ->
+                        counts[id] = (counts[id] ?: 0L) + 1L
+                        millisMap[id] = (millisMap[id] ?: 0L) + duration
+                    }
+                }
+            }
         }
+
         val contactsById = repository.getAllContacts().associateBy { it.id }
         val slices = mutableListOf<ContactStatsSlice>()
-        counts.entries.sortedByDescending { it.value }.forEachIndexed { index, (id, count) ->
-            if (count <= 0) return@forEachIndexed
+
+        // Sort by time (millis) descending so the ring and legend match
+        millisMap.entries.sortedByDescending { it.value }.forEachIndexed { index, (id, millis) ->
+            if (millis <= 0) return@forEachIndexed
+            val count = counts[id] ?: 0L
             val contact = contactsById[id]
             val label = contact?.let {
                 Contact.displayNameFor(it.firstName, it.lastName, it.displayName)
@@ -243,16 +283,31 @@ class HomeViewModel(private val repository: CalOnyxRepository) : ViewModel() {
                     contactId = id,
                     label = label,
                     color = CONTACT_STATS_PALETTE[index % CONTACT_STATS_PALETTE.size],
-                    count = count
+                    count = count,
+                    millis = millis
                 )
             )
         }
-        if (alone > 0) {
-            slices.add(ContactStatsSlice(null, "Alone time", ALONE_TIME_COLOR, alone))
+        if (aloneMillis > 0 || aloneCount > 0) {
+            slices.add(
+                ContactStatsSlice(
+                    contactId = null,
+                    label = "Alone time",
+                    color = ALONE_TIME_COLOR,
+                    count = aloneCount,
+                    millis = aloneMillis
+                )
+            )
         }
-        val rangeLabel = if (settings.statsPastDays == 0) "Today"
-        else "Last ${settings.statsPastDays + 1} days"
-        return ContactStatsData(slices, counts.values.sum() + alone, rangeLabel)
+
+        val rangeLabel = if (settings.statsPastDays <= 1) "Today"
+        else "Last ${settings.statsPastDays} days"
+
+        return ContactStatsData(
+            slices = slices,
+            totalMillis = millisMap.values.sum() + aloneMillis,
+            rangeLabel = rangeLabel
+        )
     }
 }
 
@@ -345,7 +400,7 @@ private fun computeStats(
     val perType = mutableMapOf<Long?, Long>()
     var totalWindow = 0L
     var usedUnion = 0L
-    for (d in 0..settings.statsPastDays) {
+    for (d in 0 until settings.statsPastDays) {
         val date = today.minusDays(d.toLong())
         // v1.1.2: events and all-day modes measure against the whole day;
         // fill-window mode keeps the old window. Either way today ends
@@ -399,7 +454,7 @@ private fun computeStats(
             )
         )
     }
-    val rangeLabel = if (settings.statsPastDays == 0) "Today"
-    else "Last ${settings.statsPastDays + 1} days"
+    val rangeLabel = if (settings.statsPastDays <= 1) "Today"
+    else "Last ${settings.statsPastDays} days"
     return StatsData(slices, total, rangeLabel)
 }

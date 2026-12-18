@@ -49,7 +49,7 @@ data class AppSettings(
     val removedSwatches: String = "",
     /** Auto-create contacts for unknown attendees/imported people. */
     val autoCreateContactsOnImport: Boolean = true,
-    /** Stats section: how many past days (0–30) to include alongside today. */
+    /** Stats section: how many days total (including today) the Home stats look back. Min 1. */
     val statsPastDays: Int = 7,
     /**
      * Stats scope (v1.1.0): true = the Home stats pull from ALL events,
@@ -96,7 +96,7 @@ data class AppSettings(
             fillWindowEndHour = fillEnd,
             contactSortOrder = ContactSort.fromName(contactSortOrder).name,
             textScale = textScale.coerceIn(0.5f, 3f),
-            statsPastDays = statsPastDays.coerceIn(0, 30),
+            statsPastDays = statsPastDays.coerceIn(1, 30),
             statsScope = StatsScope.fromValue(statsScope).value,
             statsMode = StatsMode.fromName(statsMode).name
         )

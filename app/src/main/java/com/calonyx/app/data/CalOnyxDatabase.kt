@@ -22,7 +22,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         Partner::class,
         Tombstone::class
     ],
-    version = 15,
+    version = 16,
     exportSchema = false
 )
 @TypeConverters(Converters::class)
@@ -388,6 +388,20 @@ abstract class CalOnyxDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * v15 → v16: v1.1.4 past-days semantics.
+         * Old value X meant “today + X past days” (0 = today only).
+         * New value X means “X days total including today” (1 = today only).
+         * Bump existing values by 1 (capped at 30) so the real window stays the same.
+         */
+        val MIGRATION_15_16 = object : Migration(15, 16) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "UPDATE `app_settings` SET `statsPastDays` = MIN(`statsPastDays` + 1, 30)"
+                )
+            }
+        }
+
         fun getInstance(context: Context): CalOnyxDatabase =
             instance ?: synchronized(this) {
                 instance ?: Room.databaseBuilder(
@@ -399,7 +413,7 @@ abstract class CalOnyxDatabase : RoomDatabase() {
                     MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7,
                     MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10,
                     MIGRATION_10_11, MIGRATION_11_12, MIGRATION_12_13,
-                    MIGRATION_13_14, MIGRATION_14_15
+                    MIGRATION_13_14, MIGRATION_14_15, MIGRATION_15_16
                 ).build().also { instance = it }
             }
     }

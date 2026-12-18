@@ -367,11 +367,8 @@ private fun StatsSection(
             )
             Row(verticalAlignment = Alignment.CenterVertically) {
                 StatsDonut(
-                    slices = contactStats.slices.map { it.color to it.count },
-                    total = contactStats.totalCount,
-                    // v0.19.0: no center number — the total counted
-                    // "Alone time" and was misleading. Types mode has
-                    // none either, by design.
+                    slices = contactStats.slices.map { it.color to it.millis },
+                    total = contactStats.totalMillis,
                     centerText = "",
                     modifier = Modifier.size(126.dp)
                 )
@@ -381,8 +378,8 @@ private fun StatsSection(
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     contactStats.slices.forEach { slice ->
-                        ContactStatsLegendRow(slice = slice)
-                    }
+                    ContactStatsLegendRow(slice = slice)
+                }
                 }
             }
         }
@@ -514,7 +511,7 @@ private fun ContactStatsLegendRow(slice: ContactStatsSlice) {
             modifier = Modifier.weight(1f)
         )
         Text(
-            text = slice.count.toString(),
+            text = "${slice.count} | %.1fh".format(slice.millis / 3_600_000.0),
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
