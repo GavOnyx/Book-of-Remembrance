@@ -121,9 +121,14 @@ class HomeViewModel(private val repository: CalOnyxRepository) : ViewModel() {
             .map { Color(it?.primary ?: 0xFFBB86FC.toInt()) }
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), Color(0xFFBB86FC))
 
+
+    val appSettings: StateFlow<AppSettings> =
+        repository.observeAppSettings()
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), AppSettings())
+        
     /**
      * Events still needing a status: UNMARKED and already started, limited
-     * to today and yesterday so a big import doesn't bury the user.
+     * to the past-days window so a big import doesn't bury the user.
      * Most-recent-first.
      */
     val unmarkedEvents: StateFlow<List<EventDisplay>> =
@@ -143,10 +148,6 @@ class HomeViewModel(private val repository: CalOnyxRepository) : ViewModel() {
                         .sortedByDescending { it.event.startTime }
                 }
         }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
-
-    val appSettings: StateFlow<AppSettings> =
-        repository.observeAppSettings()
-            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), AppSettings())
 
     val visibleMonth = MutableStateFlow(YearMonth.now())
 
